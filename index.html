@@ -1,0 +1,887 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Aidenomics Trading Journal</title>
+<!-- Pinned versions for long-term stability -->
+<script crossorigin src="https://cdnjs.cloudflare.com/ajax/libs/react/18.2.0/umd/react.production.min.js"></script>
+<script crossorigin src="https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.2.0/umd/react-dom.production.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/babel-standalone/7.23.2/babel.min.js"></script>
+<style>
+  html, body { margin: 0; padding: 0; background: #080808; font-family: 'IBM Plex Mono', monospace; }
+  #root { min-height: 100vh; }
+  * { box-sizing: border-box; }
+  ::-webkit-scrollbar { width: 4px; }
+  ::-webkit-scrollbar-thumb { background: #222; border-radius: 2px; }
+  input[type=number]::-webkit-inner-spin-button { -webkit-appearance: none; }
+  ::placeholder { color: #333 !important; }
+</style>
+<link rel="preconnect" href="https://fonts.googleapis.com" />
+<link href="https://fonts.googleapis.com/css2?family=Bebas+Neue&family=IBM+Plex+Mono:wght@300;400;500&display=swap" rel="stylesheet" />
+</head>
+<body>
+<div id="root"></div>
+<script type="text/babel">
+const { useState, useEffect, useCallback, useRef, useMemo } = React;
+
+// ─── Storage: IndexedDB — effectively unlimited (gigabytes) ───────────────
+const DB_NAME = "aidenomics-journal";
+const DB_VER  = 1;
+const STORE   = "trades";
+
+const dbPromise = new Promise((resolve, reject) => {
+  const req = indexedDB.open(DB_NAME, DB_VER);
+  req.onupgradeneeded = e => {
+    const db = e.target.result;
+    if (!db.objectStoreNames.contains(STORE)) {
+      db.createObjectStore(STORE, { keyPath: "id" });
+    }
+  };
+  req.onsuccess = e => resolve(e.target.result);
+  req.onerror   = e => reject(e.target.error);
+});
+
+async function idbGetAll() {
+  const db = await dbPromise;
+  return new Promise((res, rej) => {
+    const req = db.transaction(STORE,"readonly").objectStore(STORE).getAll();
+    req.onsuccess = e => res(e.target.result || []);
+    req.onerror   = e => rej(e.target.error);
+  });
+}
+
+async function idbSaveAll(trades) {
+  const db = await dbPromise;
+  return new Promise((res, rej) => {
+    const tx = db.transaction(STORE,"readwrite");
+    const st = tx.objectStore(STORE);
+    st.clear();
+    trades.forEach(t => st.put(t));
+    tx.oncomplete = () => res(true);
+    tx.onerror    = e => rej(e.target.error);
+  });
+}
+
+// One-time migration from old localStorage data
+async function migrateLocalStorage() {
+  try {
+    const raw = localStorage.getItem("aidenomics-journal-v5");
+    if (!raw) return;
+    const arr = JSON.parse(raw);
+    if (Array.isArray(arr) && arr.length > 0) {
+      await idbSaveAll(arr);
+      console.log("Migrated", arr.length, "trades from localStorage to IndexedDB");
+    }
+    localStorage.removeItem("aidenomics-journal-v5");
+  } catch(e) { /* silent */ }
+}
+
+// ─── Constants ─────────────────────────────────────────────────────────────
+const MODELS      = ["Proximity","EQX","Rebalance ITE","Rebalance ETI","System Basics","Other"];
+const DOL_TYPES   = ["sEQX","tEQX","EQX","PDH","PDL","LSH","LSL","Asia H","Asia L","uFVG","PSH","PSL"];
+const ENTRY_TYPES = ["CC","iFVG","RV","2nd Leg CC"];
+const RETRACE_T   = ["FVG","Sweep","EQ/OTE","Mitigation Block","None"];
+const EMOTIONS    = ["Fearful","Hesitant","Neutral","Confident","Greedy"];
+const OUTCOMES    = ["WIN","LOSS","BE"];
+const TRADE_TYPES = ["Live","Backtest","Demo","Eval"];
+const CHECKLIST   = [
+  { id:"dol",        label:"Clear & obvious DOL" },
+  { id:"retrace",    label:"Good retrace (sweep or delivery)" },
+  { id:"entry",      label:"CC or iFVG entry" },
+  { id:"sl",         label:"SL protected by FVG / swing point" },
+  { id:"proximity",  label:"Within proximity of DOL (magnet active)" },
+  { id:"noCounter",  label:"Not counter HTF DOL" },
+  { id:"fvgCreate",  label:"FVG creation / strong candles" },
+  { id:"obvious",    label:"Setup is OBVIOUS" },
+];
+
+const CLR      = { WIN:"#39d98a", LOSS:"#ff5c5c", BE:"#f5a623" };
+const TYPE_CLR = { Live:"#39d98a", Backtest:"#a78bfa", Demo:"#38bdf8", Eval:"#f5c842" };
+const MDL_CLR  = { Proximity:"#f5c842", EQX:"#a78bfa", "Rebalance ITE":"#38bdf8", "Rebalance ETI":"#fb7185", "System Basics":"#39d98a", Other:"#888" };
+const EMO_CLR  = { Fearful:"#e74c3c", Hesitant:"#e67e22", Neutral:"#95a5a6", Confident:"#39d98a", Greedy:"#f5a623" };
+
+const makeBlank = () => ({
+  date: new Date().toISOString().split("T")[0], // always today
+  symbol:"", direction:"LONG", trade_type:"Live",
+  models:[], dols:[], entry_types:[], retraces:[],
+  risk:"", rr:"", size:"", pnl:"",
+  outcome:"WIN", emotion:"Neutral", checklist:{},
+  curve_side:"Right", htf_bias:"Bullish",
+  notes:"", mistakes:"", lesson:"",
+  images:[], // [{id, name, data}]
+});
+
+function norm(t) {
+  return {
+    ...makeBlank(), ...t,
+    models:      t.models      || (t.model      ? [t.model]      : []),
+    dols:        t.dols        || (t.dol        ? [t.dol]        : []),
+    entry_types: t.entry_types || (t.entry_type ? [t.entry_type] : []),
+    retraces:    t.retraces    || (t.retrace    ? [t.retrace]    : []),
+    images:      (t.images || []).map((img, i) => img.id ? img : { ...img, id: `${t.id}-${i}` }),
+  };
+}
+
+const fmt    = v => { const n = parseFloat(v)||0; return (n>=0?"+":"-")+"$"+Math.abs(n).toFixed(0); };
+const arrStr = a => Array.isArray(a) ? a.join(", ") : (a||"—");
+const pnlClr = v => parseFloat(v)>=0 ? "#39d98a" : "#ff5c5c";
+
+// ─── Tiny design tokens ────────────────────────────────────────────────────
+const IS = { // input style
+  background:"rgba(255,255,255,0.04)", border:"1px solid rgba(255,255,255,0.09)",
+  borderRadius:2, color:"#ddd", padding:"9px 12px",
+  fontFamily:"'IBM Plex Mono',monospace", fontSize:12, outline:"none",
+  width:"100%", boxSizing:"border-box",
+};
+const TS = { // textarea style
+  ...IS, minHeight:70, resize:"vertical",
+};
+
+// ─── Small shared components ───────────────────────────────────────────────
+function FL({ children }) { // FieldLabel
+  return <div style={{fontSize:10,color:"#555",letterSpacing:"0.12em",textTransform:"uppercase",marginBottom:7,fontFamily:"'IBM Plex Mono',monospace"}}>{children}</div>;
+}
+function FW({ label, children }) { // FieldWrap
+  return <div><FL>{label}</FL>{children}</div>;
+}
+
+function Tag({ label, color, small }) {
+  return (
+    <span style={{
+      background:(color||"#333")+"22", border:`1px solid ${color||"#333"}`,
+      color:color||"#aaa", borderRadius:2,
+      padding: small ? "2px 7px" : "3px 10px",
+      fontSize: small ? 10 : 11,
+      fontFamily:"'IBM Plex Mono',monospace", letterSpacing:"0.06em", whiteSpace:"nowrap",
+      display:"inline-block",
+    }}>{label}</span>
+  );
+}
+
+function StatBox({ label, value, sub, accent }) {
+  return (
+    <div style={{background:"rgba(255,255,255,0.03)",border:"1px solid rgba(255,255,255,0.07)",borderRadius:3,padding:"16px 18px"}}>
+      <div style={{fontSize:10,color:"#555",letterSpacing:"0.14em",textTransform:"uppercase",marginBottom:7,fontFamily:"'IBM Plex Mono',monospace"}}>{label}</div>
+      <div style={{fontSize:24,fontWeight:700,color:accent||"#ddd",fontFamily:"'Bebas Neue',sans-serif",lineHeight:1,letterSpacing:"0.04em"}}>{value}</div>
+      {sub && <div style={{fontSize:10,color:"#555",marginTop:5,fontFamily:"'IBM Plex Mono',monospace"}}>{sub}</div>}
+    </div>
+  );
+}
+
+function Chk({ checked, onClick, label }) {
+  return (
+    <button onClick={onClick} style={{display:"flex",alignItems:"center",gap:8,background:"none",border:"none",cursor:"pointer",padding:"4px 0",color:checked?"#ddd":"#444",fontSize:11,fontFamily:"'IBM Plex Mono',monospace",textAlign:"left",width:"100%"}}>
+      <span style={{width:14,height:14,borderRadius:2,flexShrink:0,display:"flex",alignItems:"center",justifyContent:"center",background:checked?"#39d98a22":"transparent",border:`1px solid ${checked?"#39d98a":"#333"}`,fontSize:9,color:"#39d98a"}}>{checked?"✓":""}</span>
+      {label}
+    </button>
+  );
+}
+
+function Single({ options, value, onChange, colorMap }) {
+  return (
+    <div style={{display:"flex",flexWrap:"wrap",gap:6}}>
+      {options.map(o => {
+        const c = (colorMap||{})[o]||"#888";
+        const active = value===o;
+        return (
+          <button key={o} onClick={()=>onChange(o)} style={{padding:"6px 13px",borderRadius:2,cursor:"pointer",fontSize:11,fontFamily:"'IBM Plex Mono',monospace",background:active?c+"18":"transparent",border:`1px solid ${active?c:"rgba(255,255,255,0.08)"}`,color:active?c:"#444",transition:"all 0.12s"}}>
+            {o}
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
+function Multi({ options, values=[], onChange, colorMap, accent }) {
+  const toggle = o => values.includes(o) ? onChange(values.filter(v=>v!==o)) : onChange([...values,o]);
+  return (
+    <div style={{display:"flex",flexWrap:"wrap",gap:6}}>
+      {options.map(o => {
+        const c = (colorMap||{})[o]||accent||"#888";
+        const active = values.includes(o);
+        return (
+          <button key={o} onClick={()=>toggle(o)} style={{position:"relative",padding:"6px 13px",borderRadius:2,cursor:"pointer",fontSize:11,fontFamily:"'IBM Plex Mono',monospace",background:active?c+"22":"transparent",border:`1px solid ${active?c:"rgba(255,255,255,0.08)"}`,color:active?c:"#444",transition:"all 0.12s"}}>
+            {o}
+            {active && <span style={{position:"absolute",top:-4,right:-4,width:8,height:8,borderRadius:"50%",background:c,border:"1px solid #080808"}} />}
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
+// ─── Lightbox ──────────────────────────────────────────────────────────────
+function Lightbox({ img, onClose }) {
+  useEffect(() => {
+    const h = e => { if(e.key==="Escape") onClose(); };
+    window.addEventListener("keydown", h);
+    return () => window.removeEventListener("keydown", h);
+  }, [onClose]);
+  return (
+    <div onClick={onClose} style={{position:"fixed",top:0,left:0,right:0,bottom:0,background:"rgba(0,0,0,0.93)",zIndex:9999,display:"flex",alignItems:"center",justifyContent:"center",padding:32}}>
+      <img src={img.data} alt={img.name} style={{maxWidth:"100%",maxHeight:"100%",borderRadius:3,objectFit:"contain"}} onClick={e=>e.stopPropagation()} />
+      <button onClick={onClose} style={{position:"absolute",top:20,right:20,background:"rgba(255,255,255,0.1)",border:"1px solid rgba(255,255,255,0.2)",color:"#fff",padding:"6px 14px",cursor:"pointer",borderRadius:2,fontFamily:"'IBM Plex Mono',monospace",fontSize:11}}>
+        Close  [Esc]
+      </button>
+    </div>
+  );
+}
+
+// ─── Image Uploader ────────────────────────────────────────────────────────
+function ImgUpload({ images, onChange }) {
+  const ref = useRef();
+  const [lb, setLb] = useState(null);
+
+  const handleFiles = files => {
+    Array.from(files).forEach(file => {
+      if (!file.type.startsWith("image/")) return;
+      const reader = new FileReader();
+      reader.onload = e => onChange(prev => [...prev, { id: Date.now()+Math.random(), name: file.name, data: e.target.result }]);
+      reader.readAsDataURL(file);
+    });
+  };
+
+  const remove = id => onChange(prev => prev.filter(img => img.id !== id));
+
+  return (
+    <div>
+      <div
+        onDrop={e=>{e.preventDefault();handleFiles(e.dataTransfer.files);}}
+        onDragOver={e=>e.preventDefault()}
+        onClick={()=>ref.current.click()}
+        style={{border:"1px dashed rgba(255,255,255,0.15)",borderRadius:3,padding:16,textAlign:"center",cursor:"pointer",background:"rgba(255,255,255,0.02)",marginBottom:images.length?10:0}}
+      >
+        <div style={{fontSize:18,marginBottom:4}}>📎</div>
+        <div style={{fontSize:10,color:"#555",fontFamily:"'IBM Plex Mono',monospace"}}>Drop chart screenshots here or click to upload</div>
+        <div style={{fontSize:9,color:"#444",marginTop:3,fontFamily:"'IBM Plex Mono',monospace"}}>PNG · JPG · WEBP — no size limit</div>
+        <input ref={ref} type="file" accept="image/*" multiple onChange={e=>handleFiles(e.target.files)} style={{display:"none"}} />
+      </div>
+      {images.length > 0 && (
+        <div style={{display:"flex",flexWrap:"wrap",gap:8}}>
+          {images.map(img => (
+            <div key={img.id} style={{position:"relative",width:84,height:64}}>
+              <img src={img.data} alt={img.name} onClick={()=>setLb(img)}
+                style={{width:"100%",height:"100%",objectFit:"cover",borderRadius:2,cursor:"pointer",border:"1px solid rgba(255,255,255,0.1)"}} />
+              <button onClick={e=>{e.stopPropagation();remove(img.id);}}
+                style={{position:"absolute",top:-5,right:-5,width:16,height:16,borderRadius:"50%",background:"#ff5c5c",border:"none",color:"#fff",fontSize:9,cursor:"pointer",lineHeight:"16px",textAlign:"center",padding:0}}>✕</button>
+            </div>
+          ))}
+        </div>
+      )}
+      {lb && <Lightbox img={lb} onClose={()=>setLb(null)} />}
+    </div>
+  );
+}
+
+// ─── Trade Form (shared by new + inline edit) ──────────────────────────────
+function TradeForm({ init, onSave, onCancel, title }) {
+  const [f, setF] = useState(() => norm(init));
+  const set = (k,v) => setF(p=>({...p,[k]:v}));
+  const setImg = updater => setF(p=>({...p, images: typeof updater==="function" ? updater(p.images) : updater}));
+  const toggleChk = id => setF(p=>({...p, checklist:{...p.checklist,[id]:!p.checklist[id]}}));
+  const chkCount = Object.values(f.checklist).filter(Boolean).length;
+
+  const estPnl = useMemo(() => {
+    if (!f.risk || !f.rr) return null;
+    const r = parseFloat(f.risk), rr = parseFloat(f.rr);
+    if (isNaN(r)||isNaN(rr)) return null;
+    return f.outcome==="LOSS" ? -r : r*rr;
+  }, [f.risk, f.rr, f.outcome]);
+
+  const handleSave = () => {
+    if (!f.symbol.trim()) { alert("Symbol is required."); return; }
+    // Auto-fill PnL if blank and we can calculate
+    const out = {...f};
+    if (!out.pnl && estPnl !== null) out.pnl = estPnl.toFixed(0);
+    onSave(out);
+  };
+
+  return (
+    <div style={{padding:20,background:"rgba(255,200,66,0.02)",borderTop:"1px solid rgba(255,255,255,0.06)"}}>
+      {title && <div style={{fontSize:10,color:"#f5c842",letterSpacing:"0.14em",textTransform:"uppercase",marginBottom:16}}>{title}</div>}
+
+      <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:12,marginBottom:12}}>
+        <FW label="Date"><input type="date" value={f.date} onChange={e=>set("date",e.target.value)} style={IS} /></FW>
+        <FW label="Symbol"><input type="text" placeholder="ES, NQ, BTC…" value={f.symbol} onChange={e=>set("symbol",e.target.value.toUpperCase())} style={{...IS,textTransform:"uppercase"}} /></FW>
+      </div>
+
+      <div style={{marginBottom:12}}><FL>Trade Type</FL><Single options={TRADE_TYPES} value={f.trade_type} onChange={v=>set("trade_type",v)} colorMap={TYPE_CLR} /></div>
+
+      <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:12,marginBottom:12}}>
+        <div><FL>Direction</FL><Single options={["LONG","SHORT"]} value={f.direction} onChange={v=>set("direction",v)} colorMap={{LONG:"#39d98a",SHORT:"#ff5c5c"}} /></div>
+        <div><FL>HTF Bias</FL><Single options={["Bullish","Bearish","Neutral"]} value={f.htf_bias} onChange={v=>set("htf_bias",v)} colorMap={{Bullish:"#39d98a",Bearish:"#ff5c5c",Neutral:"#888"}} /></div>
+      </div>
+
+      <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:12,marginBottom:12}}>
+        <div><FL>Curve Side</FL><Single options={["Left","Right"]} value={f.curve_side} onChange={v=>set("curve_side",v)} colorMap={{Left:"#888",Right:"#f5c842"}} /></div>
+        <div><FL>Outcome</FL><Single options={OUTCOMES} value={f.outcome} onChange={v=>set("outcome",v)} colorMap={CLR} /></div>
+      </div>
+
+      <div style={{marginBottom:12}}><FL>Models (multi)</FL><Multi options={MODELS} values={f.models} onChange={v=>set("models",v)} colorMap={MDL_CLR} /></div>
+      <div style={{marginBottom:12}}><FL>DOL Types (multi)</FL><Multi options={DOL_TYPES} values={f.dols} onChange={v=>set("dols",v)} accent="#f5c842" /></div>
+
+      <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:12,marginBottom:12}}>
+        <div><FL>Entry Types (multi)</FL><Multi options={ENTRY_TYPES} values={f.entry_types} onChange={v=>set("entry_types",v)} accent="#38bdf8" /></div>
+        <div><FL>Retrace (multi)</FL><Multi options={RETRACE_T} values={f.retraces} onChange={v=>set("retraces",v)} accent="#888" /></div>
+      </div>
+
+      <div style={{display:"grid",gridTemplateColumns:"repeat(4,1fr)",gap:10,marginBottom:6}}>
+        <FW label="Risk ($)"><input type="number" placeholder="100" value={f.risk} onChange={e=>set("risk",e.target.value)} style={IS} /></FW>
+        <FW label="R:R Achieved"><input type="number" step="0.1" placeholder="2.5" value={f.rr} onChange={e=>set("rr",e.target.value)} style={IS} /></FW>
+        <FW label="Size"><input type="number" placeholder="1" value={f.size} onChange={e=>set("size",e.target.value)} style={IS} /></FW>
+        <FW label="P&L ($)"><input type="number" placeholder="auto" value={f.pnl} onChange={e=>set("pnl",e.target.value)} style={IS} /></FW>
+      </div>
+      {estPnl !== null && !f.pnl && (
+        <div style={{fontSize:10,color:"#555",marginBottom:12,fontFamily:"'IBM Plex Mono',monospace"}}>
+          → Auto P&L on save: <span style={{color:estPnl>=0?"#39d98a":"#ff5c5c"}}>{estPnl>=0?"+":"-"}${Math.abs(estPnl).toFixed(0)}</span>
+        </div>
+      )}
+
+      <div style={{marginBottom:14}}><FL>Emotional State</FL><Single options={EMOTIONS} value={f.emotion} onChange={v=>set("emotion",v)} colorMap={EMO_CLR} /></div>
+
+      <div style={{background:"rgba(255,255,255,0.02)",border:"1px solid rgba(255,255,255,0.06)",borderRadius:3,padding:14,marginBottom:12}}>
+        <FL>System Checklist · {chkCount}/{CHECKLIST.length}</FL>
+        <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:2}}>
+          {CHECKLIST.map(c=><Chk key={c.id} checked={!!f.checklist[c.id]} onClick={()=>toggleChk(c.id)} label={c.label} />)}
+        </div>
+      </div>
+
+      <div style={{marginBottom:14}}>
+        <FL>Chart Screenshots</FL>
+        <ImgUpload images={f.images} onChange={setImg} />
+      </div>
+
+      <div style={{display:"grid",gridTemplateColumns:"1fr 1fr 1fr",gap:10,marginBottom:16}}>
+        <FW label="Notes"><textarea placeholder="Context, what happened…" value={f.notes} onChange={e=>set("notes",e.target.value)} style={TS} /></FW>
+        <FW label="Mistakes"><textarea placeholder="Rules broken?" value={f.mistakes} onChange={e=>set("mistakes",e.target.value)} style={TS} /></FW>
+        <FW label="Lesson"><textarea placeholder="Do differently?" value={f.lesson} onChange={e=>set("lesson",e.target.value)} style={TS} /></FW>
+      </div>
+
+      <div style={{display:"flex",gap:8}}>
+        <button onClick={handleSave} style={{background:"#f5c842",color:"#000",border:"none",padding:"10px 26px",cursor:"pointer",fontSize:11,fontFamily:"'IBM Plex Mono',monospace",fontWeight:700,letterSpacing:"0.12em",textTransform:"uppercase",borderRadius:2}}>
+          Save
+        </button>
+        <button onClick={onCancel} style={{background:"transparent",border:"1px solid rgba(255,255,255,0.1)",color:"#555",padding:"10px 18px",cursor:"pointer",fontSize:11,fontFamily:"'IBM Plex Mono',monospace",borderRadius:2}}>
+          Cancel
+        </button>
+      </div>
+    </div>
+  );
+}
+
+// ─── Type filter bar ───────────────────────────────────────────────────────
+function TypeBar({ value, onChange }) {
+  return (
+    <div style={{display:"flex",gap:6,marginBottom:18}}>
+      {["ALL",...TRADE_TYPES].map(t=>{
+        const c = TYPE_CLR[t]||"#f5c842";
+        const active = value===t;
+        return (
+          <button key={t} onClick={()=>onChange(t)} style={{padding:"5px 14px",borderRadius:2,cursor:"pointer",fontSize:10,fontFamily:"'IBM Plex Mono',monospace",letterSpacing:"0.1em",background:active?c+"18":"transparent",border:`1px solid ${active?c:"rgba(255,255,255,0.08)"}`,color:active?c:"#555"}}>
+            {t}
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
+// ─── Main App ──────────────────────────────────────────────────────────────
+function App() {
+  const [trades, setTrades]       = useState([]);
+  const [view, setView]           = useState("dash");
+  const [filter, setFilter]       = useState("ALL");
+  const [typeFilter, setTypeFilter] = useState("ALL");
+  const [expandedId, setExpandedId] = useState(null);
+  const [editingId, setEditingId]  = useState(null); // inline edit
+  const [newMode, setNewMode]      = useState(false); // full-page new trade
+  const [imgLb, setImgLb]          = useState(null);
+  const [toast, setToast]          = useState(null);
+
+  // Load on mount — IndexedDB is async
+  useEffect(() => {
+    (async () => {
+      try {
+        await migrateLocalStorage(); // one-time migration from old localStorage
+        const saved = await idbGetAll();
+        if (saved.length > 0) setTrades(saved.map(norm));
+      } catch(e) { console.error("Load error:", e); }
+    })();
+  }, []);
+
+  const persist = useCallback(async updated => {
+    try { await idbSaveAll(updated); }
+    catch(e) { console.error("Save error:", e); alert("Could not save trade. Check browser storage settings."); }
+  }, []);
+
+  const showToast = msg => {
+    setToast(msg);
+    setTimeout(()=>setToast(null), 2500);
+  };
+
+  const addTrade = trade => {
+    const t = norm({ ...trade, id: Date.now() });
+    const updated = [t, ...trades];
+    setTrades(updated); persist(updated);
+    setNewMode(false);
+    showToast("Trade logged ✓");
+  };
+
+  const updateTrade = (id, trade) => {
+    const updated = trades.map(t => t.id===id ? norm({...trade, id}) : t);
+    setTrades(updated); persist(updated);
+    setEditingId(null);
+    showToast("Trade updated ✓");
+  };
+
+  const deleteTrade = id => {
+    if (!window.confirm("Delete this trade? This cannot be undone.")) return;
+    const updated = trades.filter(t => t.id !== id);
+    setTrades(updated); persist(updated);
+    if (expandedId===id) setExpandedId(null);
+    showToast("Trade deleted");
+  };
+
+  // Export / Import
+  const exportData = () => {
+    const blob = new Blob([JSON.stringify(trades, null, 2)], {type:"application/json"});
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = `aidenomics-trades-${new Date().toISOString().split("T")[0]}.json`;
+    a.click();
+  };
+
+  const importData = () => {
+    const input = document.createElement("input");
+    input.type = "file"; input.accept = ".json";
+    input.onchange = e => {
+      const file = e.target.files[0]; if (!file) return;
+      const reader = new FileReader();
+      reader.onload = ev => {
+        try {
+          const parsed = JSON.parse(ev.target.result);
+          if (!Array.isArray(parsed)) throw new Error("Invalid format");
+          const merged = [...trades];
+          let added = 0;
+          parsed.forEach(t => {
+            if (!merged.find(x => x.id===t.id)) { merged.push(norm(t)); added++; }
+          });
+          setTrades(merged); persist(merged);
+          showToast(`Imported ${added} new trade${added!==1?"s":""} ✓`);
+        } catch(err) { alert("Could not read file: "+err.message); }
+      };
+      reader.readAsText(file);
+    };
+    input.click();
+  };
+
+  // ─── Stats ──────────────────────────────────────────────────────────────
+  const dashTrades = useMemo(()=> typeFilter==="ALL" ? trades : trades.filter(t=>t.trade_type===typeFilter), [trades, typeFilter]);
+  const wins    = dashTrades.filter(t=>t.outcome==="WIN").length;
+  const losses  = dashTrades.filter(t=>t.outcome==="LOSS").length;
+  const be      = dashTrades.filter(t=>t.outcome==="BE").length;
+  const totalPnl = dashTrades.reduce((s,t)=>s+(parseFloat(t.pnl)||0),0);
+  const winRate = dashTrades.length ? Math.round(wins/dashTrades.length*100) : 0;
+  const rrTrades = dashTrades.filter(t=>t.rr && parseFloat(t.rr)>0);
+  const avgRR   = rrTrades.length ? (rrTrades.reduce((s,t)=>s+parseFloat(t.rr),0)/rrTrades.length).toFixed(2) : "—";
+  const chkScore = dashTrades.length ? Math.round(dashTrades.reduce((s,t)=>{
+    const n = Object.values(t.checklist||{}).filter(Boolean).length;
+    return s + (n/CHECKLIST.length)*100;
+  },0)/dashTrades.length) : 0;
+
+  // Equity curve
+  const equity = useMemo(() => {
+    let run = 0;
+    return [...dashTrades].sort((a,b)=>new Date(a.date)-new Date(b.date)).map((t,i)=>{
+      run += parseFloat(t.pnl)||0; return {i, y:run};
+    });
+  }, [dashTrades]);
+  const maxEq = equity.length ? Math.max(...equity.map(e=>e.y),0) : 0;
+  const minEq = equity.length ? Math.min(...equity.map(e=>e.y),0) : 0;
+  const eqRange = maxEq-minEq||1;
+  const CW=400, CH=80;
+  const pts = equity.map(p=>{
+    const x = equity.length>1 ? (p.i/(equity.length-1))*CW : CW/2;
+    const y = CH - ((p.y-minEq)/eqRange)*CH;
+    return `${x},${y}`;
+  }).join(" ");
+
+  const modelStats = useMemo(()=>MODELS.map(m=>{
+    const mt = dashTrades.filter(t=>(t.models||[]).includes(m));
+    const mw = mt.filter(t=>t.outcome==="WIN").length;
+    return {name:m, count:mt.length, wr:mt.length?Math.round(mw/mt.length*100):0, pnl:mt.reduce((s,t)=>s+(parseFloat(t.pnl)||0),0)};
+  }).filter(m=>m.count>0), [dashTrades]);
+
+  const emotionStats = useMemo(()=>EMOTIONS.map(e=>{
+    const et = dashTrades.filter(t=>t.emotion===e);
+    const ew = et.filter(t=>t.outcome==="WIN").length;
+    return {e, count:et.length, wr:et.length?Math.round(ew/et.length*100):0};
+  }).filter(e=>e.count>0), [dashTrades]);
+
+  const sorted = useMemo(()=>[...trades]
+    .filter(t=>filter==="ALL"||t.outcome===filter)
+    .filter(t=>typeFilter==="ALL"||t.trade_type===typeFilter)
+    .sort((a,b)=>new Date(b.date)-new Date(a.date)),
+  [trades, filter, typeFilter]);
+
+  // ─── Shared header nav ───────────────────────────────────────────────────
+  const Nav = ({label, target}) => (
+    <button onClick={()=>{setView(target);setNewMode(false);setEditingId(null);}} style={{background:view===target&&!newMode?"rgba(255,255,255,0.06)":"transparent",border:"none",color:view===target&&!newMode?"#ddd":"#555",padding:"10px 18px",cursor:"pointer",fontSize:11,fontFamily:"'IBM Plex Mono',monospace",letterSpacing:"0.1em",textTransform:"uppercase",borderBottom:view===target&&!newMode?"1px solid #f5c842":"1px solid transparent"}}>
+      {label}
+    </button>
+  );
+
+  return (
+    <div style={{minHeight:"100vh",background:"#080808",color:"#ddd",fontFamily:"'IBM Plex Mono',monospace"}}>
+
+      {/* Toast */}
+      {toast && (
+        <div style={{position:"fixed",bottom:24,right:24,background:"#1a1a1a",border:"1px solid rgba(255,255,255,0.1)",color:"#39d98a",padding:"10px 20px",borderRadius:3,fontSize:11,fontFamily:"'IBM Plex Mono',monospace",zIndex:9998,letterSpacing:"0.08em"}}>
+          {toast}
+        </div>
+      )}
+
+      {/* Lightbox */}
+      {imgLb && <Lightbox img={imgLb} onClose={()=>setImgLb(null)} />}
+
+      {/* Header */}
+      <div style={{borderBottom:"1px solid rgba(255,255,255,0.06)",display:"flex",alignItems:"center",justifyContent:"space-between",padding:"0 28px",position:"sticky",top:0,background:"#080808",zIndex:100}}>
+        <div style={{display:"flex",alignItems:"baseline",gap:12,padding:"14px 0"}}>
+          <span style={{fontFamily:"'Bebas Neue',sans-serif",fontSize:22,color:"#f5c842",letterSpacing:"0.12em"}}>AIDENOMICS</span>
+          <span style={{fontSize:10,color:"#444",letterSpacing:"0.2em"}}>TRADING JOURNAL</span>
+        </div>
+        <div style={{display:"flex",alignItems:"center",gap:2}}>
+          <Nav label="Dashboard" target="dash" />
+          <Nav label="Trade Log" target="log" />
+          <Nav label="Psychology" target="psych" />
+          <div style={{width:1,height:20,background:"rgba(255,255,255,0.08)",margin:"0 8px"}} />
+          <button onClick={exportData} title="Export all trades as JSON backup" style={{background:"transparent",border:"1px solid rgba(255,255,255,0.1)",color:"#555",padding:"6px 12px",cursor:"pointer",fontSize:10,fontFamily:"'IBM Plex Mono',monospace",borderRadius:2,letterSpacing:"0.08em"}}>Export ↓</button>
+          <button onClick={importData} title="Import trades from JSON backup" style={{background:"transparent",border:"1px solid rgba(255,255,255,0.1)",color:"#555",padding:"6px 12px",cursor:"pointer",fontSize:10,fontFamily:"'IBM Plex Mono',monospace",borderRadius:2,letterSpacing:"0.08em",marginLeft:4}}>Import ↑</button>
+          <button onClick={()=>{setNewMode(true);setEditingId(null);}} style={{background:"#f5c842",color:"#000",border:"none",padding:"8px 18px",cursor:"pointer",fontSize:11,fontFamily:"'IBM Plex Mono',monospace",letterSpacing:"0.1em",fontWeight:700,textTransform:"uppercase",marginLeft:10,borderRadius:2}}>
+            + LOG TRADE
+          </button>
+        </div>
+      </div>
+
+      {/* New trade overlay */}
+      {newMode && (
+        <div style={{maxWidth:720,margin:"0 auto",padding:"24px 28px"}}>
+          <div style={{fontSize:10,color:"#444",letterSpacing:"0.15em",textTransform:"uppercase",marginBottom:4}}>New Trade</div>
+          <TradeForm
+            init={makeBlank()}
+            onSave={addTrade}
+            onCancel={()=>setNewMode(false)}
+          />
+        </div>
+      )}
+
+      {!newMode && (
+        <div style={{padding:"24px 28px",maxWidth:1160,margin:"0 auto"}}>
+
+          {/* ── DASHBOARD ── */}
+          {view==="dash" && (
+            <div>
+              <TypeBar value={typeFilter} onChange={setTypeFilter} />
+              <div style={{display:"grid",gridTemplateColumns:"repeat(5,1fr)",gap:10,marginBottom:18}}>
+                <StatBox label="Net P&L" value={fmt(totalPnl)} accent={totalPnl>=0?"#39d98a":"#ff5c5c"} sub={`${dashTrades.length} trades`} />
+                <StatBox label="Win Rate" value={`${winRate}%`} accent={winRate>=55?"#39d98a":winRate>=40?"#f5a623":"#ff5c5c"} sub={`${wins}W · ${losses}L · ${be}BE`} />
+                <StatBox label="Avg R:R" value={avgRR==="—"?"—":`${avgRR}R`} sub={`${rrTrades.length} trades with R`} />
+                <StatBox label="Checklist %" value={`${chkScore}%`} accent={chkScore>=80?"#39d98a":"#f5a623"} sub="avg rules followed" />
+                <StatBox label="Best Model" value={modelStats.length?modelStats.slice().sort((a,b)=>b.wr-a.wr)[0].name.split(" ")[0]:"—"} sub="by win rate" />
+              </div>
+
+              {/* Type breakdown cards */}
+              {TRADE_TYPES.some(tt=>trades.some(t=>t.trade_type===tt)) && (
+                <div style={{display:"flex",gap:10,marginBottom:18}}>
+                  {TRADE_TYPES.map(tt=>{
+                    const ttt = trades.filter(t=>t.trade_type===tt);
+                    if (!ttt.length) return null;
+                    const tw = ttt.filter(t=>t.outcome==="WIN").length;
+                    const tp = ttt.reduce((s,t)=>s+(parseFloat(t.pnl)||0),0);
+                    return (
+                      <div key={tt} style={{flex:1,background:"rgba(255,255,255,0.02)",border:`1px solid ${TYPE_CLR[tt]}33`,borderRadius:3,padding:"13px 16px"}}>
+                        <div style={{fontSize:10,color:TYPE_CLR[tt],letterSpacing:"0.12em",textTransform:"uppercase",marginBottom:5}}>{tt}</div>
+                        <div style={{fontSize:20,fontFamily:"'Bebas Neue',sans-serif",color:tp>=0?"#39d98a":"#ff5c5c"}}>{fmt(tp)}</div>
+                        <div style={{fontSize:10,color:"#555",marginTop:3}}>{ttt.length} trades · {Math.round(tw/ttt.length*100)}% WR</div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+
+              {/* Equity curve */}
+              <div style={{background:"rgba(255,255,255,0.02)",border:"1px solid rgba(255,255,255,0.06)",borderRadius:3,padding:20,marginBottom:18}}>
+                <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:12}}>
+                  <span style={{fontSize:10,color:"#555",letterSpacing:"0.14em",textTransform:"uppercase"}}>Equity Curve</span>
+                  <span style={{fontSize:11,color:totalPnl>=0?"#39d98a":"#ff5c5c"}}>{fmt(totalPnl)}</span>
+                </div>
+                {equity.length>1?(
+                  <svg width="100%" viewBox={`-2 -4 ${CW+4} ${CH+8}`} style={{overflow:"visible"}}>
+                    <defs>
+                      <linearGradient id="eqg" x1="0" y1="0" x2="0" y2="1">
+                        <stop offset="0%" stopColor={totalPnl>=0?"#39d98a":"#ff5c5c"} stopOpacity="0.25"/>
+                        <stop offset="100%" stopColor={totalPnl>=0?"#39d98a":"#ff5c5c"} stopOpacity="0"/>
+                      </linearGradient>
+                    </defs>
+                    <line x1="0" y1={CH-((0-minEq)/eqRange)*CH} x2={CW} y2={CH-((0-minEq)/eqRange)*CH} stroke="rgba(255,255,255,0.06)" strokeWidth="1" strokeDasharray="4,4"/>
+                    <polygon points={`0,${CH} ${pts} ${CW},${CH}`} fill="url(#eqg)"/>
+                    <polyline points={pts} fill="none" stroke={totalPnl>=0?"#39d98a":"#ff5c5c"} strokeWidth="1.5"/>
+                  </svg>
+                ):(
+                  <div style={{color:"#333",fontSize:12,textAlign:"center",padding:28}}>Log trades to see your equity curve</div>
+                )}
+              </div>
+
+              <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:18}}>
+                <div style={{background:"rgba(255,255,255,0.02)",border:"1px solid rgba(255,255,255,0.06)",borderRadius:3,padding:18}}>
+                  <div style={{fontSize:10,color:"#555",letterSpacing:"0.14em",textTransform:"uppercase",marginBottom:12}}>Model Breakdown</div>
+                  {modelStats.length===0?<div style={{color:"#333",fontSize:11}}>No trades yet</div>:modelStats.map(m=>(
+                    <div key={m.name} style={{display:"flex",alignItems:"center",justifyContent:"space-between",padding:"7px 0",borderBottom:"1px solid rgba(255,255,255,0.04)"}}>
+                      <div>
+                        <div style={{fontSize:12,color:"#ccc"}}>{m.name}</div>
+                        <div style={{fontSize:10,color:"#555"}}>{m.count} trades · {m.wr}% WR</div>
+                      </div>
+                      <div style={{fontSize:13,color:m.pnl>=0?"#39d98a":"#ff5c5c",fontFamily:"'Bebas Neue',sans-serif"}}>{fmt(m.pnl)}</div>
+                    </div>
+                  ))}
+                </div>
+                <div style={{background:"rgba(255,255,255,0.02)",border:"1px solid rgba(255,255,255,0.06)",borderRadius:3,padding:18}}>
+                  <div style={{fontSize:10,color:"#555",letterSpacing:"0.14em",textTransform:"uppercase",marginBottom:12}}>DOL Performance</div>
+                  {DOL_TYPES.map(d=>{
+                    const dt = dashTrades.filter(t=>(t.dols||[]).includes(d));
+                    if (!dt.length) return null;
+                    const dw = dt.filter(t=>t.outcome==="WIN").length;
+                    const dp = dt.reduce((s,t)=>s+(parseFloat(t.pnl)||0),0);
+                    return (
+                      <div key={d} style={{display:"flex",alignItems:"center",justifyContent:"space-between",padding:"6px 0",borderBottom:"1px solid rgba(255,255,255,0.04)"}}>
+                        <div style={{display:"flex",alignItems:"center",gap:8}}>
+                          <Tag label={d} color="#f5c842" small />
+                          <span style={{fontSize:10,color:"#555"}}>{dt.length}x · {Math.round(dw/dt.length*100)}%</span>
+                        </div>
+                        <span style={{fontSize:12,color:dp>=0?"#39d98a":"#ff5c5c"}}>{fmt(dp)}</span>
+                      </div>
+                    );
+                  })}
+                  {!dashTrades.some(t=>(t.dols||[]).length)&&<div style={{color:"#333",fontSize:11}}>No DOL data yet</div>}
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* ── TRADE LOG ── */}
+          {view==="log" && (
+            <div>
+              <div style={{display:"flex",alignItems:"center",justifyContent:"space-between",marginBottom:12}}>
+                <div style={{fontSize:10,color:"#444",letterSpacing:"0.15em",textTransform:"uppercase"}}>Trade Log · {sorted.length} entries</div>
+                <div style={{display:"flex",gap:5}}>
+                  {["ALL",...OUTCOMES].map(f2=>(
+                    <button key={f2} onClick={()=>setFilter(f2)} style={{padding:"4px 11px",borderRadius:2,cursor:"pointer",fontSize:10,fontFamily:"'IBM Plex Mono',monospace",letterSpacing:"0.08em",background:filter===f2?"rgba(245,200,66,0.1)":"transparent",border:filter===f2?"1px solid #f5c842":"1px solid rgba(255,255,255,0.08)",color:filter===f2?"#f5c842":"#555"}}>
+                      {f2}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <TypeBar value={typeFilter} onChange={setTypeFilter} />
+
+              {sorted.length===0?(
+                <div style={{color:"#333",textAlign:"center",padding:"60px 0",fontSize:12}}>No trades yet. Click LOG TRADE to start.</div>
+              ):sorted.map(t=>{
+                const pnl = parseFloat(t.pnl)||0;
+                const isExp = expandedId===t.id && editingId!==t.id;
+                const isEdit = editingId===t.id;
+                const chkPct = Math.round(Object.values(t.checklist||{}).filter(Boolean).length/CHECKLIST.length*100);
+                const imgs = t.images||[];
+
+                return (
+                  <div key={t.id} style={{border:`1px solid ${isEdit?"rgba(245,200,66,0.3)":"rgba(255,255,255,0.06)"}`,borderRadius:3,marginBottom:7,overflow:"hidden"}}>
+                    {/* Summary row */}
+                    <div
+                      onClick={()=>{ if(isEdit) return; setExpandedId(isExp?null:t.id); }}
+                      style={{display:"grid",gridTemplateColumns:"86px 72px 52px 62px 1fr 1fr 52px 58px 64px 68px 88px",alignItems:"center",padding:"10px 14px",cursor:"pointer",gap:6,background:isEdit?"rgba(255,200,66,0.02)":"transparent"}}
+                      onMouseEnter={e=>e.currentTarget.style.background=isEdit?"rgba(255,200,66,0.02)":"rgba(255,255,255,0.02)"}
+                      onMouseLeave={e=>e.currentTarget.style.background=isEdit?"rgba(255,200,66,0.02)":"transparent"}
+                    >
+                      <div style={{fontSize:10,color:"#555"}}>{t.date}</div>
+                      <div style={{fontSize:13,fontWeight:700,color:"#ddd",fontFamily:"'Bebas Neue',sans-serif",letterSpacing:"0.06em"}}>{t.symbol}</div>
+                      <div><Tag label={t.direction} color={t.direction==="LONG"?"#39d98a":"#ff5c5c"} small /></div>
+                      <div><Tag label={t.trade_type||"Live"} color={TYPE_CLR[t.trade_type]||"#39d98a"} small /></div>
+                      <div style={{display:"flex",flexWrap:"wrap",gap:3}}>
+                        {(t.models||[]).slice(0,2).map(m=><Tag key={m} label={m.split(" ")[0]} color={MDL_CLR[m]||"#888"} small />)}
+                        {(t.models||[]).length>2&&<span style={{fontSize:9,color:"#555"}}>+{t.models.length-2}</span>}
+                        {!(t.models||[]).length&&<span style={{fontSize:10,color:"#444"}}>—</span>}
+                      </div>
+                      <div style={{display:"flex",flexWrap:"wrap",gap:3}}>
+                        {(t.dols||[]).slice(0,3).map(d=><Tag key={d} label={d} color="#f5c842" small />)}
+                        {(t.dols||[]).length>3&&<span style={{fontSize:9,color:"#555"}}>+{t.dols.length-3}</span>}
+                        {!(t.dols||[]).length&&<span style={{fontSize:10,color:"#444"}}>—</span>}
+                      </div>
+                      <div style={{fontSize:12,color:t.rr?"#a78bfa":"#444",fontFamily:"'Bebas Neue',sans-serif"}}>{t.rr?`${t.rr}R`:"—"}</div>
+                      <div style={{fontSize:13,color:pnlClr(pnl),fontWeight:700,fontFamily:"'Bebas Neue',sans-serif"}}>{fmt(pnl)}</div>
+                      <div><Tag label={t.outcome} color={CLR[t.outcome]} small /></div>
+                      <div>
+                        <div style={{fontSize:9,color:"#444",marginBottom:3}}>{chkPct}%{imgs.length?` 📎${imgs.length}`:""}</div>
+                        <div style={{height:3,background:"rgba(255,255,255,0.06)",borderRadius:2}}>
+                          <div style={{height:"100%",width:`${chkPct}%`,background:chkPct>=80?"#39d98a":"#f5a623",borderRadius:2}} />
+                        </div>
+                      </div>
+                      <div style={{display:"flex",gap:5,justifyContent:"flex-end"}} onClick={e=>e.stopPropagation()}>
+                        <button
+                          onClick={()=>{ setEditingId(isEdit?null:t.id); setExpandedId(null); }}
+                          style={{background:isEdit?"rgba(245,200,66,0.15)":"transparent",border:`1px solid ${isEdit?"#f5c842":"rgba(255,255,255,0.1)"}`,color:isEdit?"#f5c842":"#666",padding:"3px 8px",cursor:"pointer",fontSize:10,borderRadius:2,fontFamily:"'IBM Plex Mono',monospace"}}>
+                          {isEdit?"Editing":"Edit"}
+                        </button>
+                        <button onClick={()=>deleteTrade(t.id)} style={{background:"transparent",border:"1px solid rgba(255,92,92,0.3)",color:"#ff5c5c",padding:"3px 8px",cursor:"pointer",fontSize:10,borderRadius:2,fontFamily:"'IBM Plex Mono',monospace"}}>✕</button>
+                      </div>
+                    </div>
+
+                    {/* Inline edit */}
+                    {isEdit && (
+                      <TradeForm
+                        init={t}
+                        title="Editing Trade"
+                        onSave={updated=>updateTrade(t.id, updated)}
+                        onCancel={()=>setEditingId(null)}
+                      />
+                    )}
+
+                    {/* Expanded detail */}
+                    {isExp && !isEdit && (
+                      <div style={{borderTop:"1px solid rgba(255,255,255,0.05)",padding:16,background:"rgba(255,255,255,0.013)"}}>
+                        <div style={{display:"grid",gridTemplateColumns:"1fr 1fr 1fr",gap:20,marginBottom:imgs.length?16:0}}>
+                          <div>
+                            <div style={{fontSize:10,color:"#555",marginBottom:8,letterSpacing:"0.1em"}}>CHECKLIST</div>
+                            {CHECKLIST.map(c=>(
+                              <div key={c.id} style={{display:"flex",alignItems:"center",gap:6,marginBottom:4,fontSize:10,color:t.checklist?.[c.id]?"#39d98a":"#444"}}>
+                                <span>{t.checklist?.[c.id]?"✓":"○"}</span>{c.label}
+                              </div>
+                            ))}
+                          </div>
+                          <div>
+                            <div style={{fontSize:10,color:"#555",marginBottom:8,letterSpacing:"0.1em"}}>DETAILS</div>
+                            {[
+                              ["Type", t.trade_type],
+                              ["Bias", t.htf_bias],
+                              ["Curve", t.curve_side],
+                              ["Models", arrStr(t.models)],
+                              ["DOLs", arrStr(t.dols)],
+                              ["Entries", arrStr(t.entry_types)],
+                              ["Retrace", arrStr(t.retraces)],
+                              ["Risk", t.risk?`$${t.risk}`:null],
+                              ["R:R", t.rr?`${t.rr}R`:null],
+                              ["Size", t.size],
+                              ["Emotion", t.emotion],
+                            ].map(([k,v])=>v&&v!=="—"?(
+                              <div key={k} style={{display:"flex",justifyContent:"space-between",marginBottom:4,fontSize:10}}>
+                                <span style={{color:"#555"}}>{k}</span>
+                                <span style={{color:"#aaa",maxWidth:200,textAlign:"right"}}>{v}</span>
+                              </div>
+                            ):null)}
+                          </div>
+                          <div>
+                            {t.notes&&<div style={{marginBottom:10}}><div style={{fontSize:10,color:"#555",marginBottom:4}}>NOTES</div><div style={{fontSize:11,color:"#888",lineHeight:1.5}}>{t.notes}</div></div>}
+                            {t.mistakes&&<div style={{marginBottom:10}}><div style={{fontSize:10,color:"#ff5c5c",marginBottom:4}}>MISTAKES</div><div style={{fontSize:11,color:"#888",lineHeight:1.5}}>{t.mistakes}</div></div>}
+                            {t.lesson&&<div><div style={{fontSize:10,color:"#f5c842",marginBottom:4}}>LESSON</div><div style={{fontSize:11,color:"#888",lineHeight:1.5}}>{t.lesson}</div></div>}
+                          </div>
+                        </div>
+                        {imgs.length>0&&(
+                          <div>
+                            <div style={{fontSize:10,color:"#555",marginBottom:8,letterSpacing:"0.1em"}}>SCREENSHOTS ({imgs.length})</div>
+                            <div style={{display:"flex",flexWrap:"wrap",gap:10}}>
+                              {imgs.map(img=>(
+                                <img key={img.id||img.name} src={img.data} alt={img.name} onClick={()=>setImgLb(img)}
+                                  style={{width:150,height:100,objectFit:"cover",borderRadius:2,cursor:"pointer",border:"1px solid rgba(255,255,255,0.1)"}} />
+                              ))}
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
+          {/* ── PSYCHOLOGY ── */}
+          {view==="psych" && (
+            <div>
+              <div style={{fontSize:10,color:"#444",letterSpacing:"0.15em",textTransform:"uppercase",marginBottom:14}}>Psychology Analysis</div>
+              <TypeBar value={typeFilter} onChange={setTypeFilter} />
+
+              <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:18,marginBottom:18}}>
+                <div style={{background:"rgba(255,255,255,0.02)",border:"1px solid rgba(255,255,255,0.06)",borderRadius:3,padding:18}}>
+                  <div style={{fontSize:10,color:"#555",letterSpacing:"0.14em",textTransform:"uppercase",marginBottom:12}}>Emotion vs Win Rate</div>
+                  {emotionStats.length===0?<div style={{color:"#333",fontSize:11}}>No data yet</div>:emotionStats.map(e=>{
+                    const c=EMO_CLR[e.e];
+                    return (
+                      <div key={e.e} style={{marginBottom:12}}>
+                        <div style={{display:"flex",justifyContent:"space-between",marginBottom:4}}>
+                          <span style={{fontSize:11,color:c}}>{e.e}</span>
+                          <span style={{fontSize:11,color:"#aaa"}}>{e.wr}% WR · {e.count} trades</span>
+                        </div>
+                        <div style={{height:3,background:"rgba(255,255,255,0.06)",borderRadius:2}}>
+                          <div style={{height:"100%",width:`${e.wr}%`,background:c,borderRadius:2}} />
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+                <div style={{background:"rgba(255,255,255,0.02)",border:"1px solid rgba(255,255,255,0.06)",borderRadius:3,padding:18}}>
+                  <div style={{fontSize:10,color:"#555",letterSpacing:"0.14em",textTransform:"uppercase",marginBottom:12}}>Rule Compliance</div>
+                  {CHECKLIST.map(c=>{
+                    const tot = dashTrades.filter(t=>t.checklist).length;
+                    const fol = dashTrades.filter(t=>t.checklist?.[c.id]).length;
+                    const pct = tot?Math.round(fol/tot*100):0;
+                    const winW = dashTrades.filter(t=>t.checklist?.[c.id]&&t.outcome==="WIN").length;
+                    const totW = dashTrades.filter(t=>t.checklist?.[c.id]).length;
+                    const wr = totW?Math.round(winW/totW*100):0;
+                    return (
+                      <div key={c.id} style={{marginBottom:10}}>
+                        <div style={{display:"flex",justifyContent:"space-between",marginBottom:3}}>
+                          <span style={{fontSize:10,color:"#aaa"}}>{c.label}</span>
+                          <span style={{fontSize:10,color:"#555"}}>{pct}% · {wr}% WR</span>
+                        </div>
+                        <div style={{height:2,background:"rgba(255,255,255,0.05)",borderRadius:2}}>
+                          <div style={{height:"100%",width:`${pct}%`,background:pct>=80?"#39d98a":pct>=50?"#f5a623":"#ff5c5c",borderRadius:2}} />
+                        </div>
+                      </div>
+                    );
+                  })}
+                  {!dashTrades.length&&<div style={{color:"#333",fontSize:11}}>No data yet</div>}
+                </div>
+              </div>
+
+              <div style={{background:"rgba(255,255,255,0.02)",border:"1px solid rgba(255,255,255,0.06)",borderRadius:3,padding:18}}>
+                <div style={{fontSize:10,color:"#555",letterSpacing:"0.14em",textTransform:"uppercase",marginBottom:12}}>Lessons & Mistakes</div>
+                {dashTrades.filter(t=>t.mistakes||t.lesson).length===0?(
+                  <div style={{color:"#333",fontSize:11}}>No lessons recorded yet.</div>
+                ):dashTrades.filter(t=>t.mistakes||t.lesson).slice(0,12).map(t=>(
+                  <div key={t.id} style={{padding:"11px 0",borderBottom:"1px solid rgba(255,255,255,0.04)"}}>
+                    <div style={{display:"flex",gap:10,marginBottom:5,alignItems:"center"}}>
+                      <span style={{fontSize:10,color:"#444"}}>{t.date}</span>
+                      <span style={{fontSize:11,color:"#aaa",fontFamily:"'Bebas Neue',sans-serif"}}>{t.symbol}</span>
+                      <Tag label={t.outcome} color={CLR[t.outcome]} small />
+                      <Tag label={t.trade_type||"Live"} color={TYPE_CLR[t.trade_type]||"#39d98a"} small />
+                    </div>
+                    {t.mistakes&&<div style={{fontSize:11,color:"rgba(255,92,92,0.7)",marginBottom:3}}>⚠ {t.mistakes}</div>}
+                    {t.lesson&&<div style={{fontSize:11,color:"rgba(245,200,66,0.7)"}}>→ {t.lesson}</div>}
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+        </div>
+      )}
+    </div>
+  );
+}
+
+const container = document.getElementById("root");
+const root = ReactDOM.createRoot(container);
+root.render(<App />);
+</script>
+</body>
+</html>
